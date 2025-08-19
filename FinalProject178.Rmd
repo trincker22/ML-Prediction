@@ -1,0 +1,705 @@
+---
+title: "FinalProject"
+output: html_document
+date: "2025-03-06"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+rm(list = ls())
+
+library(tidyverse)
+library(fixest)
+library(glmnet)
+library(MASS)
+library(mlbench)
+library(splines)
+library(mgcv)
+library(scales)
+
+
+# another way to get data: 
+# use library(hdm)
+# data(pensions)
+
+set.seed(123)
+
+df0 <- read.table("~/Downloads/data_tr.txt", header = TRUE)
+df <- read.table("~/Downloads/data_tr.txt", header = TRUE)
+pr <- read.table("~/Downloads/data_for_prediction.txt", header = TRUE)
+# get rid of x index col 
+df <- df[,-1]
+
+
+df <- drop_na(df, colnames(df))
+
+outliers <- df$tw > 1000000
+df <- df[!outliers, ]
+summary(outliers)
+# droppped 14 obs
+#percent dropped
+14/7933
+
+ggplot(df, aes(x = tw)) + 
+  geom_histogram()
+
+#dif in distributions after dropping 
+summary(df0$tw)
+summary(df$tw)
+```
+
+Below: creating 3rd order polynomials for all continuous features, cbinding with all binaries and binary*continuous interactions. 
+B*C interactions are limited to those I believed were theoretically relevant: inc_twoearn, hmort_twoearn,hval_twoearn, ira_e401, nifa_e401. 
+
+
+```{r data cleaning}
+
+all_lin <- lm(tw ~ ., data = df)
+summary(all_lin)
+# we will want to disclude perfectly multicollinear estimates
+# here it has dropped hequity (linear combo of mortgage and house value), and col, 
+# which can be predicted by other education variables. So we are just going to exclude those altogether
+df <- df[,-c(8,15)]
+
+
+#seperate matrices for continuous/binary features, outcome tw vector. need this format for glmnet
+continuous_X <- subset(df, select = c(ira, nifa, inc, hmort, hval, educ, age, fsize))
+binary_X <- subset(df, select = c(e401, male, twoearn, nohs, hs, smcol, marr))
+tw <- df$tw
+
+# here i am writing up binary*continous interaction just for a few variables where i think it makes sense. 
+# i could have done poly(continuous_X, 3) first but i didnt want to have to pull the names out lol
+poly_inc <- poly(continuous_X$inc, 3, raw = TRUE)
+poly_hmort <- poly(continuous_X$hmort, 3, raw = TRUE)
+poly_hval <- poly(continuous_X$hval, 3, raw = TRUE)
+poly_ira <- poly(continuous_X$ira, 3, raw = TRUE)
+poly_nifa <- poly(continuous_X$nifa, 3, raw = TRUE)
+
+inc_twoearn <- poly_inc * binary_X$twoearn
+hmort_twoearn <- poly_hmort * binary_X$twoearn
+hval_twoearn <- poly_hval * binary_X$twoearn
+ira_e401 <- poly_ira * binary_X$e401
+nifa_e401 <- poly_nifa * binary_X$e401
+
+#naming all cols here because it was causing problems in regression with colnames "1", "2",...
+colnames(inc_twoearn) <- paste0("inc_poly", 1:3, "twoearn")
+colnames(hmort_twoearn) <- paste0("hmort_poly", 1:3, "twoearn")
+colnames(hval_twoearn) <- paste0("hval_poly", 1:3, "twoearn")
+colnames(ira_e401) <- paste0("ira_poly", 1:3, "e401")
+colnames(nifa_e401) <- paste0("nifa_poly", 1:3, "e401")
+
+binand_int <- cbind(binary_X, inc_twoearn, hmort_twoearn, hval_twoearn, ira_e401, nifa_e401)
+minX <- cbind(continuous_X, binary_X, inc_twoearn, hmort_twoearn, hval_twoearn, ira_e401, nifa_e401)
+
+# then poly for all continuous 3rd order 
+poly_terms <- poly(as.matrix(continuous_X), degree = 3, raw = TRUE)
+
+# X contains 3rd order continuous Xs, binary Xs, and 5 interactions that make theoretical sense 
+X <- cbind(poly_terms, binary_X,  
+  inc_twoearn, hmort_twoearn, hval_twoearn,  
+  ira_e401, nifa_e401  
+)
+
+df1 <- cbind(tw, X)
+
+
+# now, I am doing this again but for less features. the regularization methods handle this well but BSS/FSS do not 
+# so here there will be no polynomial interactions (but still 3rd order polys)
+
+# loop getting poly of each var independently, giving a name (so interpretable). lapply <3
+poly_list <- lapply(names(continuous_X), function(var_name) {
+  poly_terms <- poly(continuous_X[[var_name]], 3, raw = TRUE)
+  colnames(poly_terms) <- paste(var_name, 1:3, sep = "_")
+  return(poly_terms)
+})
+
+poly3 <- do.call(cbind, poly_list)
+
+smallX <- cbind(poly3, binary_X, inc_twoearn, hmort_twoearn, hval_twoearn, ira_e401, nifa_e401)
+smalldf <- cbind(tw, smallX)
+
+
+```
+
+
+```{r plots, echo=FALSE}
+
+
+# now i am looking for association. using facetwrap to see all continuous vars 
+# at the same time, need long data to do this hence setup below. 
+df_long <- pivot_longer(df, cols = c(ira, nifa, inc, hmort, hval, educ, age, fsize), 
+                        names_to = "variable", values_to = "value")
+
+ggplot(df_long, aes(x = value, y = tw)) +
+  geom_point(alpha = 0.5) +  
+  facet_wrap(~variable, scales = "free_x") + 
+  theme_classic()+
+  labs(x = "Continuous Variables", y = "tw", title = "Total Wealth by Continuous Variables")
+# nifa seems like a strong predictor
+
+# for binary, using violin bc i tried box and quartiles were too close to really see 
+# dropping outliers just here so the distribution is more visible
+df_long_binary <- pivot_longer(df, cols = c(e401, male, twoearn, nohs, hs, smcol, marr), 
+                               names_to = "variable", values_to = "value")
+df_long_binary$value <- as.factor(df_long_binary$value)
+
+ggplot(df_long_binary, aes(x = value, y = tw)) +
+  geom_violin(fill = "darkgreen", alpha = 0.7) +  
+  facet_wrap(~variable, scales = "free_x") +
+  coord_cartesian(ylim = c(-25000, 300000)) + 
+  theme_classic()+
+  labs(x = "Binary Variables", y = "tw", title = "Total Wealth by Binary Variables")
+
+
+```
+
+
+```{r subset selection}
+
+nullmin <- lm(tw ~ 1, data = df)
+fullmin <- lm(tw ~ ., data = df)
+
+# forwardsmin <- stepAIC(nullmin, scope = list(lower = nullmin, upper = fullmin), trace = FALSE, direction = "forward") 
+# backwardsmin <- stepAIC(fullmin, scope = list(lower = nullmin, upper = fullmin), trace = FALSE, direction ="backward")
+# summary(forwardsmin)
+# summary(backwardsmin)
+
+formin <- lm(formula = tw ~ hval + nifa + ira + inc + e401 + twoearn + 
+    age + hmort + male, data = df)
+backmin <- lm(formula = tw ~ ira + e401 + nifa + inc + hmort + hval + male + 
+    twoearn + age, data = df)
+
+nulls <- lm(tw ~ 1, data = smalldf)
+fulls <- lm(tw ~ ., data = smalldf)
+
+# forwardsmall <- stepAIC(nulls, scope = list(lower = nulls, upper = fulls), trace = FALSE, direction = "forward") 
+# backwardsmall <- stepAIC(fulls, scope = list(lower = nulls, upper = fulls), trace = FALSE, direction = "backward")
+
+forward_small <- lm(formula = tw ~ ira_1 + ira_2 + nifa_1 + nifa_2 + inc_2 + inc_3 + 
+    hmort_1 + hval_1 + hval_2 + hval_3 + age_2 + e401 + male + 
+    inc_poly3twoearn + hmort_poly1twoearn + hmort_poly2twoearn + 
+    hmort_poly3twoearn + hval_poly1twoearn + hval_poly2twoearn + 
+    ira_poly1e401 + ira_poly2e401 + nifa_poly1e401 + nifa_poly2e401 + 
+    nifa_poly3e401, data = smalldf)
+
+backward_small <- lm(formula = tw ~ ira_1 + ira_2 + nifa_1 + nifa_2 + inc_2 + inc_3 + 
+    hmort_1 + hval_1 + hval_2 + hval_3 + age_2 + e401 + male + 
+    inc_poly3twoearn + hmort_poly1twoearn + hmort_poly2twoearn + 
+    hmort_poly3twoearn + hval_poly1twoearn + hval_poly2twoearn + 
+    ira_poly1e401 + ira_poly2e401 + nifa_poly1e401 + nifa_poly2e401 + 
+    nifa_poly3e401, data = smalldf)
+
+null <- lm(tw ~ 1, data = df1)
+full <- lm(tw ~., data = df1)
+
+mean((df1$tw - predict(null))^2)
+mean((df1$tw - predict(full))^2)
+
+# forward_reg <- stepAIC(null, scope = list(lower = null, upper = full), trace = FALSE, direction = "forward") 
+
+fwformula <- tw ~ `0.1.0.0.0.0.0.0` + `0.0.0.0.1.0.1.0` + `0.0.0.1.0.0.1.0` + 
+    `1.0.0.0.0.0.0.0` + `0.0.0.0.1.0.2.0` + `0.0.1.0.0.0.2.0` + 
+    `0.0.0.1.0.0.2.0` + `0.2.0.0.0.0.0.0` + e401 + `0.0.2.0.0.0.1.0` + 
+    inc_poly1twoearn + `2.0.0.0.0.1.0.0` + nifa_poly1e401 + `1.0.0.0.1.0.1.0` + 
+    `2.0.0.1.0.0.0.0` + `1.0.0.2.0.0.0.0` + `0.0.0.0.1.0.0.0` + 
+    `0.0.2.1.0.0.0.0` + `0.1.0.1.0.1.0.0` + `0.1.1.1.0.0.0.0` + 
+    `0.1.0.0.0.0.1.0` + `1.0.0.0.1.1.0.0` + `0.1.0.2.0.0.0.0` + 
+    `1.0.0.0.1.0.0.0` + `1.0.0.0.0.2.0.0` + hmort_poly2twoearn + 
+    `0.3.0.0.0.0.0.0` + `1.0.0.0.0.1.0.0` + `0.2.0.0.0.1.0.0` + 
+    `1.1.0.1.0.0.0.0` + `1.1.0.0.0.0.1.0` + `1.1.0.0.0.0.0.1` + 
+    `0.1.0.0.1.0.0.1` + `0.1.1.0.1.0.0.0` + `0.1.0.0.1.1.0.0` + 
+    nifa_poly2e401 + `0.0.2.0.1.0.0.0` + `0.1.0.0.1.0.1.0` + 
+    `0.1.0.0.0.1.1.0` + `0.1.0.1.0.0.1.0` + `0.0.1.0.2.0.0.0` + 
+    `0.1.0.1.0.0.0.1` + `0.1.2.0.0.0.0.0` + `0.0.0.0.3.0.0.0` + 
+    `0.0.1.0.0.0.1.0` + `0.0.2.0.0.0.0.1` + `0.0.1.1.0.0.0.1` + 
+    `0.0.0.0.0.0.2.1` + `0.1.1.0.0.0.0.1` + `0.1.0.0.2.0.0.0` + 
+    hmort_poly1twoearn + hval_poly1twoearn + `2.0.0.0.0.0.1.0` + 
+    `0.0.0.2.0.0.0.1` + `2.0.0.0.0.0.0.1` + male + marr + hval_poly2twoearn + 
+    `0.1.0.0.0.1.0.1` + `0.1.0.0.0.0.0.2` + `0.2.0.0.0.0.0.1` + 
+    `0.2.0.1.0.0.0.0` + `1.2.0.0.0.0.0.0` + `0.1.1.0.0.0.0.0` + 
+    `1.0.1.0.0.1.0.0` + `2.0.1.0.0.0.0.0` + `1.0.1.1.0.0.0.0` + 
+    `0.1.1.0.0.0.1.0` + `1.0.1.0.0.0.0.1` + `1.0.0.0.1.0.0.1` + 
+    `0.2.0.0.1.0.0.0` + `0.2.0.0.0.0.1.0` + `0.1.0.0.1.0.0.0` + 
+    `0.2.1.0.0.0.0.0` + `0.1.0.1.0.0.0.0` + `0.0.0.1.0.1.0.1` + 
+    `0.0.0.2.0.0.0.0` + `0.0.1.0.0.1.1.0` + `0.0.1.0.0.2.0.0` + 
+    `0.0.1.0.1.0.0.0` + `0.0.1.0.1.1.0.0` + `0.0.0.2.0.1.0.0` + 
+    `0.0.1.1.0.1.0.0` + `0.0.0.0.1.1.0.1` + `0.0.0.0.0.1.0.0` + 
+    `0.0.1.0.1.0.0.1` + smcol + `3.0.0.0.0.0.0.0` + `0.0.1.1.0.0.1.0` + 
+    `0.0.2.0.0.0.0.0` + `0.0.2.0.0.1.0.0` + `0.0.0.0.1.1.1.0` + 
+    `0.1.1.0.0.1.0.0` + `0.0.1.1.0.0.0.0` + `0.0.0.1.0.1.1.0` + 
+    `0.0.0.1.0.2.0.0` + `0.0.0.0.1.2.0.0` + `0.0.1.0.0.0.0.0` + 
+    `0.0.1.0.0.1.0.0` + `0.0.1.0.0.0.1.1` + `0.0.0.1.0.0.0.2` + 
+    `1.0.0.0.2.0.0.0` + `1.0.0.0.0.0.0.1` + `1.0.0.0.0.1.0.1` + 
+    `0.0.0.0.1.0.1.1` + `0.0.1.2.0.0.0.0` + hmort_poly3twoearn + 
+    `0.0.0.3.0.0.0.0` + `0.0.0.0.2.1.0.0` + `1.0.1.0.0.0.1.0`
+
+forward <- lm(formula = fwformula, 
+    data = df1)
+
+# backward_reg <- stepAIC(full, scope = list(lower = null, upper = full), trace = FALSE, direction = "backward")
+
+bwformula <- tw ~ `1.0.0.0.0.0.0.0` + `1.1.0.0.0.0.0.0` + `0.2.0.0.0.0.0.0` + 
+    `0.3.0.0.0.0.0.0` + `0.0.1.0.0.0.0.0` + `1.0.1.0.0.0.0.0` + 
+    `2.0.1.0.0.0.0.0` + `1.1.1.0.0.0.0.0` + `0.2.1.0.0.0.0.0` + 
+    `0.0.2.0.0.0.0.0` + `0.1.2.0.0.0.0.0` + `0.0.3.0.0.0.0.0` + 
+    `0.0.0.1.0.0.0.0` + `1.0.0.1.0.0.0.0` + `2.0.0.1.0.0.0.0` + 
+    `0.1.0.1.0.0.0.0` + `1.1.0.1.0.0.0.0` + `0.2.0.1.0.0.0.0` + 
+    `0.0.1.1.0.0.0.0` + `1.0.1.1.0.0.0.0` + `0.1.1.1.0.0.0.0` + 
+    `0.0.2.1.0.0.0.0` + `1.0.0.2.0.0.0.0` + `0.1.0.2.0.0.0.0` + 
+    `0.0.1.2.0.0.0.0` + `0.0.0.3.0.0.0.0` + `1.0.0.0.1.0.0.0` + 
+    `0.1.0.0.1.0.0.0` + `0.2.0.0.1.0.0.0` + `0.0.1.0.1.0.0.0` + 
+    `1.0.1.0.1.0.0.0` + `0.1.1.0.1.0.0.0` + `0.0.2.0.1.0.0.0` + 
+    `0.0.0.1.1.0.0.0` + `1.0.0.1.1.0.0.0` + `0.0.0.2.1.0.0.0` + 
+    `1.0.0.0.2.0.0.0` + `0.1.0.0.2.0.0.0` + `0.0.1.0.2.0.0.0` + 
+    `0.0.0.0.3.0.0.0` + `0.0.0.0.0.1.0.0` + `1.0.0.0.0.1.0.0` + 
+    `2.0.0.0.0.1.0.0` + `0.1.0.0.0.1.0.0` + `1.1.0.0.0.1.0.0` + 
+    `0.2.0.0.0.1.0.0` + `0.0.1.0.0.1.0.0` + `1.0.1.0.0.1.0.0` + 
+    `0.1.1.0.0.1.0.0` + `0.0.2.0.0.1.0.0` + `1.0.0.1.0.1.0.0` + 
+    `0.1.0.1.0.1.0.0` + `0.0.1.1.0.1.0.0` + `0.0.0.2.0.1.0.0` + 
+    `0.0.0.0.1.1.0.0` + `1.0.0.0.1.1.0.0` + `0.1.0.0.1.1.0.0` + 
+    `0.0.1.0.1.1.0.0` + `1.0.0.0.0.2.0.0` + `0.0.1.0.0.2.0.0` + 
+    `0.0.0.1.0.2.0.0` + `0.0.0.0.0.3.0.0` + `0.0.0.0.0.0.1.0` + 
+    `2.0.0.0.0.0.1.0` + `0.1.0.0.0.0.1.0` + `0.2.0.0.0.0.1.0` + 
+    `0.0.1.0.0.0.1.0` + `1.0.1.0.0.0.1.0` + `0.1.1.0.0.0.1.0` + 
+    `0.0.2.0.0.0.1.0` + `1.0.0.1.0.0.1.0` + `0.0.1.1.0.0.1.0` + 
+    `0.0.0.0.1.0.1.0` + `0.1.0.0.1.0.1.0` + `0.0.0.1.1.0.1.0` + 
+    `0.0.0.0.0.1.1.0` + `1.0.0.0.0.1.1.0` + `0.1.0.0.0.1.1.0` + 
+    `0.0.1.0.0.1.1.0` + `0.0.0.1.0.1.1.0` + `0.0.0.0.1.1.1.0` + 
+    `0.0.0.0.0.0.2.0` + `0.1.0.0.0.0.2.0` + `0.0.1.0.0.0.2.0` + 
+    `0.0.0.0.1.0.2.0` + `0.0.0.0.0.1.2.0` + `0.0.0.0.0.0.0.1` + 
+    `1.0.0.0.0.0.0.1` + `1.1.0.0.0.0.0.1` + `0.2.0.0.0.0.0.1` + 
+    `0.0.1.0.0.0.0.1` + `1.0.1.0.0.0.0.1` + `0.0.2.0.0.0.0.1` + 
+    `0.0.0.1.0.0.0.1` + `1.0.0.1.0.0.0.1` + `0.1.0.1.0.0.0.1` + 
+    `1.0.0.0.1.0.0.1` + `0.1.0.0.1.0.0.1` + `0.0.1.0.1.0.0.1` + 
+    `0.0.0.0.2.0.0.1` + `0.0.0.0.0.1.0.1` + `1.0.0.0.0.1.0.1` + 
+    `0.1.0.0.0.1.0.1` + `0.0.1.0.0.1.0.1` + `0.0.0.1.0.1.0.1` + 
+    `0.0.0.0.1.1.0.1` + `0.0.0.0.0.2.0.1` + `0.1.0.0.0.0.1.1` + 
+    `0.0.1.0.0.0.1.1` + `0.0.0.1.0.0.1.1` + `0.0.0.0.0.1.1.1` + 
+    `0.0.0.0.0.0.0.2` + `0.1.0.0.0.0.0.2` + `0.0.0.1.0.0.0.2` + 
+    `0.0.0.0.1.0.0.2` + `0.0.0.0.0.1.0.2` + e401 + male + inc_poly2twoearn + 
+    inc_poly3twoearn + hmort_poly1twoearn + hmort_poly2twoearn + 
+    hmort_poly3twoearn + hval_poly1twoearn + ira_poly1e401 + 
+    ira_poly2e401 + ira_poly3e401 + nifa_poly1e401 + nifa_poly2e401
+
+backward <- lm(formula = bwformula, 
+    data = df1)
+
+# just getting a sense of performance, will do MPSE for everything later
+
+models <- list(
+"Forward Small" = forward_small,
+"Backward Small" = backward_small,
+"Forward All" = forward,
+"Backward All" = backward, # best
+"Forward Min" = formin, 
+"Backward Min" = backmin,
+"Null" = null,
+"Full All" = full, 
+"Full Small"= fulls, 
+"Full Min"= fullmin
+)
+
+modelev <- data.frame( 
+  R2 = sapply(models, function(mod) summary(mod)$r.squared),
+  AdjR2 = sapply(models, function(mod) summary(mod)$adj.r.squared),
+  AIC = sapply(models, AIC)
+)
+
+modelev <- modelev %>% arrange(AIC)
+modelev
+
+
+```
+
+```{r stepwise CV}
+
+# 20 fold cv for min models 
+
+n <- nrow(df)
+k <- 20
+id <- sample(rep(1:k, length.out = n))
+
+mspemin <- matrix(nrow = 20, ncol = 2)
+
+for (f in 1:k) {
+  test <- (id == f) 
+  train <- !test    
+
+  formin <- lm(tw ~ hval + nifa + ira + inc + e401 + twoearn + 
+                 age + hmort + male, data = df[train, ])
+  backmin <- lm(tw ~ ira + e401 + nifa + inc + hmort + hval + male + 
+                   twoearn + age, data = df[train, ])
+
+  predf <- predict(formin, newdata = df[test, ]) 
+  predb <- predict(backmin, newdata = df[test, ]) 
+
+  twtest <- df$tw[test] 
+
+  mspemin[f, 1] <- mean((twtest - predf)^2)
+  mspemin[f, 2] <- mean((twtest - predb)^2)
+}
+
+minnames <- c("Forward Min", "Backward Min")
+
+mins <- data.frame(
+  Model = minnames,
+  MSPE = colMeans(mspemin) 
+)
+
+
+
+# 20 fold cv for small models 
+
+n <- nrow(smalldf)
+k <- 20
+id <- sample(rep(1:k, length.out = n))
+
+mspesmall <- matrix(nrow = 20, ncol = 2)
+
+for (f in 1:k) {
+  test <- (id == f) 
+  train <- !test 
+  
+forward_small <- lm(formula = tw ~ ira_1 + ira_2 + nifa_1 + nifa_2 + inc_2 + inc_3 + 
+    hmort_1 + hval_1 + hval_2 + hval_3 + age_2 + e401 + male + 
+    inc_poly3twoearn + hmort_poly1twoearn + hmort_poly2twoearn + 
+    hmort_poly3twoearn + hval_poly1twoearn + hval_poly2twoearn + 
+    ira_poly1e401 + ira_poly2e401 + nifa_poly1e401 + nifa_poly2e401 + 
+    nifa_poly3e401, data = smalldf[train, ])
+
+backward_small <- lm(formula = tw ~ ira_1 + ira_2 + nifa_1 + nifa_2 + inc_2 + inc_3 + 
+    hmort_1 + hval_1 + hval_2 + hval_3 + age_2 + e401 + male + 
+    inc_poly3twoearn + hmort_poly1twoearn + hmort_poly2twoearn + 
+    hmort_poly3twoearn + hval_poly1twoearn + hval_poly2twoearn + 
+    ira_poly1e401 + ira_poly2e401 + nifa_poly1e401 + nifa_poly2e401 + 
+    nifa_poly3e401, data = smalldf[train, ])
+
+  predfs <- predict(forward_small, newdata = smalldf[test, ]) 
+  predbs <- predict(backward_small, newdata = smalldf[test, ]) 
+
+  twtest <- smalldf$tw[test] 
+
+  mspesmall[f, 1] <- mean((twtest - predfs)^2)
+  mspesmall[f, 2] <- mean((twtest - predbs)^2)
+}
+
+smallnames <- c("Forward Small", "Backward Small")
+
+small <- data.frame(
+  Model = smallnames,
+  MSPE = colMeans(mspesmall) 
+)
+
+
+# 20 fold cv for largest models (defined the formula in the last chunk because it was huge)
+
+n <- nrow(df1)
+k <- 20
+id <- sample(rep(1:k, length.out = n))
+
+mspe1 <- matrix(nrow = 20, ncol = 4)
+
+for (f in 1:k) {
+  test <- (id == f) 
+  train <- !test    
+
+null <- lm(tw ~ 1, data = df1[train,])
+full <- lm(tw ~., data = df1[train,])
+forward <- lm(formula = fwformula, data = df1[train,])
+backward <- lm(formula = bwformula, data = df1[train,])
+
+  prednull <- predict(null, newdata = df1[test, ])
+  predfull <- predict(full, newdata = df1[test, ])
+  predf1 <- predict(forward, newdata = df1[test, ]) 
+  predb1 <- predict(backward, newdata = df1[test, ]) 
+
+  twtest <- df1$tw[test] 
+
+  mspe1[f, 1] <- mean((twtest - predf1)^2)
+  mspe1[f, 2] <- mean((twtest - predb1)^2)
+  mspe1[f, 3] <- mean((twtest - prednull)^2)
+  mspe1[f, 4] <- mean((twtest - predfull)^2)
+}
+
+
+largenames <- c("Forward All", "Backward All", "Null", "Forward All")
+
+large <- data.frame(
+  Model = largenames,
+  MSPE = colMeans(mspe1) 
+)
+
+final_results <- rbind(mins, small, large)
+print(final_results)
+
+
+modelev$Model <- rownames(modelev)
+final_results <- final_results %>%
+  left_join(modelev, by = c("Model" = "Model"))
+
+print(final_results)
+
+
+# write.csv(final_results, "stepwiseselectioneval.csv", row.names = FALSE)
+
+
+```
+
+
+
+```{r regularization}
+# Regularization CV w/ all 3 sets of predictors
+# for reference: 
+#  dim(df)
+# [1] 7933   16
+# > dim(smallX)
+# [1] 7933   46
+# > dim(df1)
+# [1] 7933  187
+
+datasets <- list(
+  "X" = X,
+  "smallX" = smallX,
+  "minX" = minX
+)
+
+# setup lambda and vectors/matrices to store results from the loop 
+lambda_seq <- 10^seq(6, 1, by = -.05)
+# i checked and this lambda seq gives a good range for each seperate regression 
+# vectors to store regression vals to put in summary table
+model_names <- character()
+best_lambdas <- numeric()
+mspe_values <- numeric()  
+types <- character()  
+
+#initialize list to store models from loop 
+ridge_models <- list()
+lasso_models <- list()
+
+# running for the three different sets of features
+for (i in seq_along(datasets)) {
+  dataset_name <- names(datasets)[i]
+  dataset <- as.matrix(datasets[[i]])
+  
+  # running ridge regression for each of 3 datasets, then storing their lambda, mspe, name, and regression type
+  rr <- cv.glmnet(dataset, tw, alpha = 0, lambda = lambda_seq)
+  ridge_models[[dataset_name]] <- rr  # storing the ridge model
+  best_lambdas <- c(best_lambdas, rr$lambda.min)
+  mspe_values <- c(mspe_values, rr$cvm[rr$lambda == rr$lambda.min]) 
+  model_names <- c(model_names, paste0("ridge", dataset_name))
+  types <- c(types, "Ridge")
+  
+  # running lasso doing the same 
+  las <- cv.glmnet(dataset, tw, alpha = 1, lambda = lambda_seq)
+  lasso_models[[dataset_name]] <- las  # storing the lasso model
+  best_lambdas <- c(best_lambdas, las$lambda.min)
+  mspe_values <- c(mspe_values, las$cvm[las$lambda == las$lambda.min])  
+  model_names <- c(model_names, paste0("lasso", dataset_name))
+  types <- c(types, "Lasso")
+  
+  # plots (also helps see if lambda seq was appropriate)
+  plot(rr)
+  plot(las)
+}
+
+
+# make results df 
+results <- data.frame(
+  Model = model_names,
+  Type = types,
+  Dataset = rep(names(datasets), each = 2),  # each dataset has 2 models (ridge and lasso)
+  Best_Lambda = best_lambdas,
+  MSPE = mspe_values  # dont need averaging because I just extracted the results from the cv that glmnet ran 
+)
+
+results <- results %>% arrange(MSPE)  # sorting bc the numbers are too big to compare by looking at least for me lol 
+print(results)
+
+# write.csv(results, "regulareval.csv", row.names = FALSE)
+
+model_mspe <- results[, c("Model", "MSPE")]
+final_mspe <- final_results[, c("Model", "MSPE")]
+# what i had before combined_mspe <- bind_rows(final_mspe, model_mspe)
+
+
+#rbind because I am trying to append these rows to the bottom, not add cols to the right 
+combined_mspe <- rbind(model_mspe, final_mspe)
+
+
+combined_mspe
+
+
+
+```
+
+
+
+
+```{r polynomials}
+
+# defining X and Y again 
+continuous_vars <- c("ira", "nifa", "inc", "hmort", "hval", "age")
+response_var <- "tw"
+
+
+# max 8: the loop will run for polynomial degrees 1 through 8 
+# initializing results df, which has model name and MSPE. did string as factor false so 
+# model names are not treated as a factor variable 
+max_poly_degree <- 8
+polyeval <- data.frame(
+  Model = character(),
+  MSPE = numeric(),
+  stringsAsFactors = FALSE
+)
+
+lambda_seq <- 10^seq(6, 1, by = -.05)
+
+for (degree in 1:max_poly_degree) {
+# applying poly to each continuous var independently, will cycle through degrees
+  poly_terms <- lapply(continuous_vars, function(var) {
+    poly(df[[var]], degree = degree, raw = TRUE)
+  })
+  
+# cbinding poly, binary, and 5 continuous*binary interactins into one matrix to run reg
+  X <- do.call(cbind, poly_terms)  
+  X <- cbind(X, binand_int, drop = FALSE) 
+  X <- as.matrix(X)
+
+  #make y vector
+  y <- df[[response_var]]
+  
+# ridge, just extract mspe
+  ridge_cv <- cv.glmnet(X, y, alpha = 0, lambda = lambda_seq)
+  ridge_mspe <- ridge_cv$cvm[ridge_cv$lambda == ridge_cv$lambda.min]
+  plot(ridge_cv)
+  
+  #lasso
+  lasso_cv <- cv.glmnet(X, y, alpha = 1, lambda = lambda_seq)
+  lasso_mspe <- lasso_cv$cvm[lasso_cv$lambda == lasso_cv$lambda.min]
+  plot(lasso_cv)
+  
+#store: naming model, pulling mspe from glmnet. 
+  polyeval <- rbind(polyeval, data.frame(
+    Model = paste0("Ridge (Degree ", degree, ")"),
+    MSPE = ridge_mspe
+  ))
+  polyeval <- rbind(polyeval, data.frame(
+    Model = paste0("Lasso (Degree ", degree, ")"),
+    MSPE = lasso_mspe
+  ))
+}
+
+# using anti_join to remove duplicate columns as I append my polynomial results to the full results list 
+# that way when I am running this multiple times and changing small things the combined_mspe df doesnt explode
+combined_mspe <- combined_mspe %>%
+  anti_join(polyeval, by = "Model") %>%
+  bind_rows(polyeval)
+
+
+
+# cant for my life get the TRUE FALSE key off on the right side sorry, but i am clear on that they are both regularization methods 
+ggplot(polyeval, aes(x = Model, y = MSPE, color = grepl("Ridge", Model))) +
+  geom_point(size = 3) +
+  labs(title = "MSPE by Model",
+       x = "Model",
+       y = "MSPE",
+       color = "Regularization") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+  scale_y_continuous(labels = comma) # gets out of scientific nitation 
+
+
+```
+
+
+
+
+```{r splines}
+
+# last section splines
+# here assigning group ids and initializing results matrix 
+n <- nrow(df)
+k <- 20
+id <- sample(rep(1:k, length.out = n))
+mspegam <- matrix(nrow = 20, ncol = 6)  
+
+for (f in 1:k) {
+  test <- (id == f) 
+  train <- !test    
+  
+  #testing different gamma values with splines and natural splines. The default method is 
+  # generalized cross validation 
+  gam_model_gamma2 <- gam(tw ~ s(ira) + s(nifa) + s(inc) + s(hmort) + s(hval) + s(age) + 
+                            e401 + male + twoearn + smcol + marr, data = df[train,], gamma = 2.0)
+  gam_model_gamma3 <- gam(tw ~ s(ira) + s(nifa) + s(inc) + s(hmort) + s(hval) + s(age) + 
+                            e401 + male + twoearn + smcol + marr, data = df[train,], gamma = 3)
+  gam_model_gamma2.5 <- gam(tw ~ s(ira) + s(nifa) + s(inc) + s(hmort) + s(hval) + s(age) + 
+                              e401 + male + twoearn + smcol + marr, data = df[train,], gamma = 2.5)
+  
+  
+  ns_model_gamma2<- gam(tw ~ ns(ira) + ns(nifa) + ns(inc) + ns(hmort) + ns(hval) + ns(age) + 
+                              e401 + male + twoearn, data = df[train,], gamma = 2)
+  ns_model_gamma1.5<- gam(tw ~ ns(ira) + ns(nifa) + ns(inc) + ns(hmort) + ns(hval) + ns(age) + 
+                              e401 + male + twoearn, data = df[train,], gamma = 1.5)
+  ns_model_gamma2.5<- gam(tw ~ ns(ira) + ns(nifa) + ns(inc) + ns(hmort) + ns(hval) + ns(age) + 
+                              e401 + male + twoearn, data = df[train,], gamma = 2.5) 
+  
+  # predictions
+  predgam_gamma2 <- predict(gam_model_gamma2, newdata = df[test, ])
+  predgam_gamma3 <- predict(gam_model_gamma3, newdata = df[test, ])
+  predgam_gamma2.5 <- predict(gam_model_gamma2.5, newdata = df[test, ])
+  predns_model_gamma2 <- predict(ns_model_gamma2, newdata = df[test, ])
+  predns_model_gamma1.5 <- predict(ns_model_gamma1.5, newdata = df[test, ])
+  predns_model_gamma2.5 <- predict(ns_model_gamma2.5, newdata = df[test, ])
+  
+  # pull test tw 
+  twtest <- df$tw[test]
+  
+# write mspes into respective cols of the results matrix
+  mspegam[f, 1] <- mean((twtest - predgam_gamma2)^2)
+  mspegam[f, 2] <- mean((twtest - predgam_gamma3)^2)
+  mspegam[f, 3] <- mean((twtest - predgam_gamma2.5)^2)
+  mspegam[f, 4] <- mean((twtest - predns_model_gamma2)^2)
+  mspegam[f, 5] <- mean((twtest - predns_model_gamma1.5)^2)
+  mspegam[f, 6] <- mean((twtest - predns_model_gamma2.5)^2)
+}
+
+# manually adding model names for results df 
+gamname <- c("GAM (gamma= 2)", "GAM (gamma=3)", "GAM (gamma=2.5)", "NS (gamma=2)", 
+             "NS (gamma=1.5)", "NS (gamma=2.5)")
+
+# store results, this time taking colmeans of mspe because we have 10 observatiosn per model 
+gameval <- data.frame(
+  Model = gamname,
+  MSPE = colMeans(mspegam)
+)
+
+print(gameval)
+
+combined_mspe <- rbind(combined_mspe, gameval)
+
+
+# write.csv(gameval, "gameval.csv", row.names = FALSE)
+# write.csv(combined_mspe, "combined_mspe.csv", row.names = FALSE)
+
+
+
+```
+Even though I set the seed at the very beginning of the project, there is still variation on which model is ranking highest on combined_mspe, possibly because in some cases I am doing the cross validation manually while in others it is done though the package so I have less control. 
+
+
+```{r prediction}
+
+
+
+finalmodel <- gam(tw ~ s(ira) + s(nifa) + s(inc) + s(hmort) + s(hval) + s(age) + e401 + male + twoearn + smcol + marr, data = df, gamma = 2.5)
+
+
+prediction <- predict(finalmodel, newdata = pr)
+
+# write.csv(prediction, "prediction.csv", row.names = FALSE)
+
+
+
+```
